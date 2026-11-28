@@ -508,10 +508,13 @@ def next_objective(job, first):
     the newest open one, then a fixed early ladder.
     """
     if first:
-        return ('Build first: compile with `g++ -O1 -g -std=c++17 <source> -o '
-                'target` (add `-fsanitize=address,undefined` for the twin), start '
-                'it under timeout with a real config, prove one clean request, '
-                'then read the parsers. Do not read the whole file first.')
+        # BOOTSTRAP.md already holds the exact commands that were run and the
+        # status a real GET returned; repeating a guess here sent one round off
+        # to compile with the wrong language standard.
+        return ('Read BOOTSTRAP.md: the build and the boot were already done for '
+                'you, including the Host header a clean request needs. Confirm '
+                'one request of your own, then go straight at the parsers and '
+                'the sinks they feed. Do not re-read the whole file first.')
     path = job / 'FINDINGS.md'
     best = None
     if path.exists():
