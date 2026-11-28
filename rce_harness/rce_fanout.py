@@ -22,9 +22,15 @@ import sys
 import time
 import types
 
-# Nanodollars per token, worst-case: every input token billed as a cache write,
-# every output token at the output rate. Mirrors toksec counted_requests PRICES.
-NANO_PER_TOKEN = 1250
+# Nanodollars per token, from toksec counted_requests PRICES (input / cached
+# input / cache write / output). Long resumed sessions are ~96% cache hits, so
+# pricing every token at the cache-write rate overstated spend about 4x and made
+# a "$20" hunt stop near $5 of real cost. Price the real mix instead.
+PRICES = {'input': 1000, 'cached_input': 50, 'cache_write': 1250, 'output': 5000}
+# Blended rate used only where a token count is all we have (money -> ceiling).
+# Measured on this workload: ~1,200 uncached input, ~3.1M cached, ~120k output
+# per 3.35M tokens, i.e. ~270 nanodollars/token.
+NANO_PER_TOKEN = 300
 # One build plus one probe is about this much; below it a round dies mid-read.
 MIN_ROUND_TOKENS = 60_000
 # A killed round can keep its thread writer lock briefly; resuming into it fails
@@ -324,7 +330,9 @@ and prefer `mkdir -p` plus `> file` over cleaning up. The watchdog can kill you
 without warning, and a killed round banks nothing that lives only in context.
 
 Record each one in FINDINGS.md immediately as a new pipe row (`MECHANISM n`),
-with its tier, trigger, rung and artifact. Keep DIARY.md current AS YOU WORK: one short line
+with its tier, trigger, rung and artifact. Your closing verdict must repeat each
+live lead as a `LEDGER: <id> | <tier> | <claim> | <rung> | <artifact> |
+<status>` line so the runner can append it even if the round is killed. Keep DIARY.md current AS YOU WORK: one short line
 after every probe, build or observation — never save diary writes for the
 end. The round can be killed at any moment; only the diary survives it. A
 round that ends without DIARY.md having grown is a FAILED round.
@@ -339,8 +347,13 @@ CLOSING_PROMPT = """\
 Stop exploring. Do not run any more probes, builds, or file reads.
 
 Write your verdict now: one short sentence on what the round established, then
-one item per live lead (advance it, close it, or kill it with the reason), and
-make the very last line exactly this marker:
+one `LEDGER:` line per lead you touched, in exactly this shape (six piped
+fields, tier `T0`-`T5`, status `open` / `closed` / `killed: <reason>`):
+`LEDGER: <id> | <tier> | <claim> | <rung> | <artifact> | <status>`
+Reuse an existing id to update it; use the next free `H<n>` for a new lead.
+The runner appends these to `FINDINGS.md` for you, so this line is the only
+durable record of the lead -- do not skip it. Then make the very last line
+exactly this marker:
 `RCE CONFIRMED: <mechanism>` if you banked a new mechanism; otherwise
 `NO RCE FOUND: <family> <admitted set>` if you genuinely closed a family.
 """
@@ -435,6 +448,59 @@ def session_tokens(codex_home, session_id):
         if usage:
             total += usage.get('total_tokens', 0)
     return total or None
+
+
+USAGE_KEYS = ('input_tokens', 'cached_input_tokens', 'cache_write_input_tokens',
+              'output_tokens')
+
+
+def session_usage(codex_home, session_id):
+    """Summed usage components from the rollout, or None.
+
+    `session_tokens` gives the watchdog a single number; pricing needs the mix,
+    because a long resumed session is almost all cache hits and the cached rate
+    is 1/25th of the cache-write rate.
+    """
+    if not session_id:
+        return None
+    hits = list((Path(codex_home) / 'sessions').rglob(f'*{session_id}.jsonl'))
+    if not hits:
+        return None
+    total = dict.fromkeys(USAGE_KEYS, 0)
+    seen = False
+    for line in hits[0].read_text(errors='replace').splitlines():
+        try:
+            rec = json.loads(line)
+        except ValueError:
+            continue
+        usage = rec.get('usage') or (rec.get('payload') or {}).get('usage')
+        if not usage:
+            continue
+        seen = True
+        for key in USAGE_KEYS:
+            total[key] += usage.get(key, 0) or 0
+    return total if seen else None
+
+
+def usd_from_usage(usage):
+    """Cost of a usage dict at the pinned rates, in dollars."""
+    if not usage:
+        return Decimal(0)
+    cached = usage.get('cached_input_tokens', 0) or 0
+    written = usage.get('cache_write_input_tokens', 0) or 0
+    uncached = max(0, (usage.get('input_tokens', 0) or 0) - cached - written)
+    output = usage.get('output_tokens', 0) or 0
+    nano = (uncached * PRICES['input'] + cached * PRICES['cached_input']
+            + written * PRICES['cache_write'] + output * PRICES['output'])
+    return Decimal(nano) / Decimal(1_000_000_000)
+
+
+def usage_delta(after, before):
+    """Per-round usage: the session totals are cumulative across resumed rounds."""
+    if not after:
+        return None
+    before = before or {}
+    return {k: max(0, after.get(k, 0) - before.get(k, 0)) for k in USAGE_KEYS}
 
 
 def run_watched(cmd, job, env, allow_tokens, args, baseline=0,
@@ -618,6 +684,76 @@ def closing_marker(text):
         if match:
             return match.group(1)
     return None
+
+
+LEDGER_LINE_RE = re.compile(r'^[\s>*`\-]*LEDGER:[\s`]*(.+)$', re.MULTILINE)
+LEDGER_COLS = ('id', 'tier', 'claim', 'rung', 'artifact', 'status')
+
+
+def parse_ledger_lines(text):
+    """Rows the round asked to be written to the ledger.
+
+    The verdict is prose, so a parser cannot recover hypotheses from it. Ask for
+    one machine-readable line per lead instead (`LEDGER: id | tier | claim |
+    rung | artifact | status`) and append those. Without this the table never
+    grew past its seeded row and every round re-derived its own objective.
+    """
+    rows = []
+    for match in LEDGER_LINE_RE.finditer(text or ''):
+        cells = [c.strip().strip('`').strip() for c in match.group(1).split('|')]
+        if len(cells) < 6:
+            continue
+        cells = cells[:6]
+        if not cells[0] or cells[0].lower() == 'id':
+            continue
+        if not re.fullmatch(r'[A-Za-z]*\d+', cells[0]):
+            continue
+        if not re.search(r'\bT[0-5]\b', cells[1]):
+            continue
+        if not cells[5]:
+            cells[5] = 'open'
+        rows.append(cells)
+    return rows
+
+
+def apply_ledger(job, text):
+    """Merge parsed rows into FINDINGS.md, appending or updating in place.
+
+    Never deletes a row: a known id keeps its position and gets the new rung,
+    artifact and status, so a round closing H2 does not renumber anything.
+    """
+    rows = parse_ledger_lines(text)
+    path = job / 'FINDINGS.md'
+    if not rows or not path.exists():
+        return []
+    lines = path.read_text(errors='replace').splitlines()
+    start = next((i for i, line in enumerate(lines)
+                  if line.lstrip().startswith('|')
+                  and line.split('|')[1].strip().lower() == 'id'), None)
+    if start is None:
+        return []
+    end = start
+    while end < len(lines) and lines[end].lstrip().startswith('|'):
+        end += 1
+    block = [l for l in lines[start:end]]
+    body = block[2:]  # header + separator
+    known = {}
+    for i, line in enumerate(body):
+        cells = [c.strip() for c in line.strip().strip('|').split('|')]
+        if cells and cells[0]:
+            known[cells[0]] = i
+    changed = []
+    for cells in rows:
+        line = '| ' + ' | '.join(cells) + ' |'
+        if cells[0] in known:
+            body[known[cells[0]]] = line
+        else:
+            known[cells[0]] = len(body)
+            body.append(line)
+        changed.append(cells[0])
+    lines[start:end] = block[:2] + body
+    path.write_text('\n'.join(lines) + '\n')
+    return changed
 
 
 def fmt_usd(amount):
@@ -1045,6 +1181,8 @@ def run_round(job, target, state, args, round_no):
     # after the model has had a chance to bank its last diary line.
     allow_tokens = int(ceiling * 0.85) if ceiling else None
     baseline = (session_tokens(args.codex_home, sid_source) or 0) if resume else 0
+    usage_baseline = (session_usage(args.codex_home, sid_source) if resume
+                      else None)
     round_room = min(remaining, Decimal(str(args.round_usd))) if args.round_usd else remaining
     # Measured before the seed so `diary_written` still means "the model moved".
     diary_before = (job / 'DIARY.md').stat().st_size if (job / 'DIARY.md').exists() else 0
@@ -1086,7 +1224,11 @@ def run_round(job, target, state, args, round_no):
     # The session total is cumulative, so a resumed round bills its own delta;
     # a fresh round starts from zero and the delta is the whole session.
     round_tokens = (tokens - baseline) if tokens is not None else None
-    spent = cost_usd(round_tokens)
+    sid_text = sid.group(1) if sid else None
+    round_usage = usage_delta(session_usage(args.codex_home, sid_text) if sid_text
+                              else None, usage_baseline)
+    spent = (usd_from_usage(round_usage) if round_usage
+             else cost_usd(round_tokens))
     # The prompt and the brief both quote the marker text, so a plain substring
     # search fires on echoes. Only an anchored, near-final marker line counts.
     parts = re.split(r'^codex\s*$', output, flags=re.MULTILINE)
@@ -1098,16 +1240,27 @@ def run_round(job, target, state, args, round_no):
         # reached its verdict line. Buy one short resume of the same session and
         # bill whatever it costs on top of the round.
         before = session_tokens(args.codex_home, sid.group(1)) or 0
+        before_usage = session_usage(args.codex_home, sid.group(1))
         close_out = close_round(job, target, args, env, sid.group(1),
                                 round_tokens)[1]
         after = session_tokens(args.codex_home, sid.group(1)) or 0
         closing_tokens = max(0, after - before) or (read_tokens_used(close_out) or 0)
         round_tokens = (round_tokens or 0) + closing_tokens
-        spent = cost_usd(round_tokens)
+        close_usage = usage_delta(session_usage(args.codex_home, sid.group(1)),
+                                  before_usage)
+        if close_usage:
+            round_usage = round_usage or {}
+            for key, val in close_usage.items():
+                round_usage[key] = round_usage.get(key, 0) + val
+        spent = (usd_from_usage(round_usage) if round_usage
+                 else cost_usd(round_tokens))
         marker = closing_marker(close_out) or marker
         elapsed = time.time() - started
     confirmed = marker == 'RCE CONFIRMED'
     negative = marker == 'NO RCE FOUND'
+    closing_output = locals().get('close_out')
+    verdict_text = closing_output if closing_output else result_text
+    ledger_ids = apply_ledger(job, verdict_text)
     state['used_usd'] += spent
     diary_after = (job / 'DIARY.md').stat().st_size if (job / 'DIARY.md').exists() else 0
     findings_after = (job / 'FINDINGS.md').stat().st_size if (job / 'FINDINGS.md').exists() else 0
@@ -1125,6 +1278,8 @@ def run_round(job, target, state, args, round_no):
         'diary_written': diary_written,
         'findings_written': findings_written,
         'failed': not diary_written,
+        'usage': round_usage,
+        'ledger_ids': ledger_ids,
     })
     (job / 'rounds.jsonl').open('a').write(json.dumps(state['rounds'][-1]) + '\n')
     (job / 'last_round_output.txt').write_text(output[-8000:])

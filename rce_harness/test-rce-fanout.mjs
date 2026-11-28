@@ -265,6 +265,74 @@ const stallOut = JSON.parse(execFileSync('python3', ['-c', stallTest], { cwd: RE
 eq('a stalled closing turn is retried', stallOut.calls, 2);
 eq('the retried stalled turn yields its verdict', stallOut.marker, 'NO RCE FOUND');
 
+console.log('\n==== ledger write-through tests ====\n');
+
+// Rounds never grew the ledger: they wrote prose to the diary and a vague
+// verdict, so next_objective() stayed pinned to the seeded H1 row. The verdict
+// now carries machine-readable LEDGER lines and the runner merges them.
+const led = `
+import importlib.util, json, pathlib, tempfile, re
+spec = importlib.util.spec_from_file_location('rf', 'rce_harness/rce_fanout.py')
+m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+nl = chr(10); q = chr(34) * 3; bt = chr(96)
+tpl = pathlib.Path('rce_harness/rce_fanout.py').read_text()
+t = re.search('FINDINGS_TEMPLATE = ' + q + '(.*?)' + q, tpl, re.S).group(1)
+verdict = nl.join([
+    'Round established the parser is bounded.',
+    'LEDGER: H1 | T0 | boot E2E | E3 | run.log | closed',
+    'LEDGER: H2 | T2 | origin body length trusted past spool | E2 | p/3/run.log | open',
+    bt + 'LEDGER: H3 | T3 | alias map survives prefix strip | E1 | main.cpp:88 | killed: not attacker-controlled' + bt,
+    '',
+    'NO RCE FOUND: framing sweep E0'])
+with tempfile.TemporaryDirectory() as d:
+    job = pathlib.Path(d)
+    seeded = t.replace('{target}', 't').replace('{rows}', '| H1 | T0 | boot | E0 | | open |')
+    (job / 'FINDINGS.md').write_text(seeded)
+    ids_new = m.apply_ledger(job, verdict)
+    ids_again = m.apply_ledger(job, verdict)
+    text = (job / 'FINDINGS.md').read_text()
+    pick = m.next_objective(job, False)
+    ledger_sec = text.split('## Ledger', 1)[1].split('Rungs:', 1)[0]
+    rows = sum(1 for l in ledger_sec.splitlines()
+               if l.startswith('| H') and l.count('|') == 7)
+print(json.dumps({'ids': ids_new, 'again': ids_again, 'rows': rows,
+                  'text': text, 'pick': pick}))
+`;
+const ledOut = JSON.parse(execFileSync('python3', ['-c', led], { cwd: REPO, encoding: 'utf8' }));
+eq('every LEDGER line is applied in order', JSON.stringify(ledOut.ids), JSON.stringify(['H1', 'H2', 'H3']));
+eq('re-applying the same verdict adds no duplicate rows', ledOut.rows, 3);
+eq('an existing id is updated, not renumbered', ledOut.text.includes('| H1 | T0 | boot E2E | E3 |'), true);
+eq('the packed open T2 lead now drives the objective',
+   ledOut.pick.startsWith('Advance the open T2 lead, or kill it: | H2 | T2 |'), true);
+eq('no H4 row appeared out of nowhere', ledOut.text.includes('H4'), false);
+
+console.log('\n==== pricing tests ====\n');
+
+// A long resumed session is ~96% cache hits. Pricing every token at the
+// cache-write rate overstated spend ~4x, so a "$20" hunt stopped near $5.
+const price = `
+import importlib.util, json
+spec = importlib.util.spec_from_file_location('rf', 'rce_harness/rce_fanout.py')
+m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+mix = {'input_tokens': 1000000, 'cached_input_tokens': 960000,
+       'cache_write_input_tokens': 0, 'output_tokens': 40000}
+alt = {'input_tokens': 1000000, 'cached_input_tokens': 1000000,
+       'cache_write_input_tokens': 0, 'output_tokens': 0}
+print(json.dumps({
+  'real': str(m.usd_from_usage(mix)),
+  'cached_only_input': str(m.usd_from_usage(alt)),
+  'delta': m.usage_delta({'input_tokens': 50, 'cached_input_tokens': 10,
+                          'cache_write_input_tokens': 0, 'output_tokens': 5},
+                         {'input_tokens': 20, 'cached_input_tokens': 0,
+                          'cache_write_input_tokens': 0, 'output_tokens': 1}),
+}))
+`;
+const priceOut = JSON.parse(execFileSync('python3', ['-c', price], { cwd: REPO, encoding: 'utf8' }));
+eq('a 96%-cached 1M-token round costs 29c, not $1.25', priceOut.real, '0.288');
+eq('1M cached input tokens cost 5c, 25x under the uncached rate', priceOut.cached_only_input, '0.05');
+eq('a resumed round bills only its delta', JSON.stringify(priceOut.delta),
+   JSON.stringify({"input_tokens": 30, "cached_input_tokens": 10, "cache_write_input_tokens": 0, "output_tokens": 4}));
+
 try {
   execFileSync('python3', ['rce_harness/gen_hunt_brief.py', '--check'], { cwd: REPO, stdio: 'pipe' });
   pass++; console.log('  ok   brief matches the canonical document');
