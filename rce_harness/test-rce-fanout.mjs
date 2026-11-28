@@ -80,6 +80,37 @@ eq('declared key list is reproduced exactly, no scraped extras', bootOut.keys.jo
 eq('listen/origin/auth get three distinct ports', bootOut.addrs.length, 3);
 eq('a scratch include driver is not chosen as the program', bootOut.source, 'main.cpp');
 
+console.log('\n==== objective picker tests ====\n');
+
+// Ledger parsing must not be hijacked by prose tier mentions, and a prose-only
+// findings file must fall back to the newest open diary thread.
+const obj = `
+import importlib.util, json, pathlib, tempfile
+spec = importlib.util.spec_from_file_location('rf', 'rce_harness/rce_fanout.py')
+m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+with tempfile.TemporaryDirectory() as d:
+    job = pathlib.Path(d)
+    (job / 'FINDINGS.md').write_text(
+        '| id | tier | claim | rung | artifact | status |\\n'
+        '|---|---|---|---|---|---|\\n'
+        '| H1 | T0 | boot E2E | E2 | | open |\\n'
+        '| H2 | T2 | parked-auth reuse expiry | E1 | | open |\\n'
+        '| H3 | T1 | pipeline_depth | E0 | | closed: not unsafe |\\n'
+        'prose mentions T4 in a paragraph\\n')
+    ledger_pick = m.next_objective(job, False)
+    (job / 'DIARY.md').write_text(
+        'R2: framing suspect. Next: CRLF probe.\\n'
+        'R3: fuzz clean. Next: instrument close() for double-close.\\n')
+    (job / 'FINDINGS.md').write_text('prose only, no table, says T5\\n')
+    diary_pick = m.next_objective(job, False)
+print(json.dumps({'ledger': ledger_pick, 'diary': diary_pick}))
+`;
+const objOut = JSON.parse(execFileSync('python3', ['-c', obj], { cwd: REPO, encoding: 'utf8' }));
+eq('ledger rows drive the objective, prose T4 does not',
+   objOut.ledger.startsWith('Advance the open T2'), true);
+eq('prose-only findings falls back to the newest diary thread',
+   objOut.diary, 'Continue the last open thread: instrument close() for double-close.');
+
 try {
   execFileSync('python3', ['rce_harness/gen_hunt_brief.py', '--check'], { cwd: REPO, stdio: 'pipe' });
   pass++; console.log('  ok   brief matches the canonical document');

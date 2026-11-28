@@ -38,20 +38,33 @@ The runner can kill the round at any moment; only what is written here
 survives. Keep under 200 lines; compress older lines as you go.
 """
 
+LEDGER_ROWS = [
+    ('H1', 'T0', 'Build and boot the target; prove one clean request E2E',
+     'E0', '', 'open'),
+]
+
+
 FINDINGS_TEMPLATE = """\
 # FINDINGS — {target}
 
-One running decision log. Update in place; never delete.
+One running decision log. Update in place; never delete a row: close or kill
+it instead, with the reason in `status`.
 
 ## Ledger
 
 | id | tier | claim | rung | artifact | status |
 |---|---|---|---|---|---|
-| H1 | T0 | first open hypothesis | E0 | | open |
+{rows}
 
 Rungs: E0 read, E1 quoted code plus reachability, E2 built probe with a
 captured effect, E3 reproduced on the release build. Never claim a rung you
 have not reached. `status` is `open`, `closed`, or `killed: <reason>`.
+
+## Notes
+
+Free-form observations are fine below, but the runner reads this ledger table:
+keep every live hypothesis in it, one row per hypothesis, and never renumber
+existing ids.
 """
 
 # The brief is generated: it is a projection of the canonical doc, so
@@ -398,7 +411,14 @@ def next_objective(job, first):
     best = None
     if path.exists():
         for line in path.read_text(errors='replace').splitlines():
+            # Ledger rows are pipe-delimited; prose mentions of T3 must not
+            # hijack the pick, so only structured rows carry tier.
+            if not line.lstrip().startswith('|'):
+                continue
             if 'closed' in line.lower() or 'killed' in line.lower():
+                continue
+            cells = [c.strip() for c in line.strip().strip('|').split('|')]
+            if len(cells) < 6 or cells[0] in ('id', '---') or not cells[1]:
                 continue
             tier = TIER_RE.search(line)
             if not tier:
@@ -408,6 +428,17 @@ def next_objective(job, first):
                 best = (rank, line.strip()[:160])
     if best:
         return f'Advance the open T{best[0]} lead, or kill it: {best[1]}'
+    # A ledger is optional; the diary is not. The newest open line is the
+    # cheapest live objective when the agent has drifted into prose.
+    diary = job / 'DIARY.md'
+    if diary.exists():
+        for line in reversed(diary.read_text(errors='replace').splitlines()):
+            text = line.strip()
+            if not text or 'Next:' not in text:
+                continue
+            tail = text.split('Next:', 1)[1].strip()
+            if tail:
+                return f'Continue the last open thread: {tail[:160]}'
     return ('Pick the strongest open hypothesis in FINDINGS.md and take it one '
             'tier further, or close it with its admitted set.')
 
@@ -650,7 +681,10 @@ def prepare_job(target):
                            ('HUNT_BRIEF.md', HUNT_BRIEF)):
         path = target / name
         if not path.exists():
-            path.write_text(template.format(target=target.name))
+            path.write_text(template.format(
+                target=target.name,
+                rows='\n'.join(f'| {i} | {t} | {c} | {r} | {a} | {s} |'
+                               for i, t, c, r, a, s in LEDGER_ROWS)))
     # An AGENTS.md reliably trips the classifier; drop one if present.
     stale = target / 'AGENTS.md'
     if stale.exists():
@@ -746,7 +780,10 @@ def run_round(job, target, state, args, round_no):
     tokens = session_tokens(args.codex_home, sid.group(1)) if sid else None
     if tokens is None:
         tokens = read_tokens_used(output)
-    spent = cost_usd(tokens - baseline if tokens is not None else None)
+    # The session total is cumulative, so a resumed round bills its own delta;
+    # a fresh round starts from zero and the delta is the whole session.
+    round_tokens = (tokens - baseline) if tokens is not None else None
+    spent = cost_usd(round_tokens)
     # The prompt and the brief both quote the marker text, so a plain substring
     # search fires on echoes. Only an anchored, near-final marker line counts.
     parts = re.split(r'^codex\s*$', output, flags=re.MULTILINE)
@@ -760,7 +797,7 @@ def run_round(job, target, state, args, round_no):
     diary_written = diary_after > diary_before
     findings_written = findings_after > findings_before
     state['rounds'].append({
-        'round': round_no, 'tokens': tokens, 'cost_usd': str(spent),
+        'round': round_no, 'tokens': round_tokens, 'cost_usd': str(spent),
         'seconds': elapsed, 'rc': done.returncode,
         'confirmed': confirmed,
         'negative': negative,
