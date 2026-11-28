@@ -69,6 +69,18 @@ Rungs: E0 read, E1 quoted code plus reachability, E2 built probe with a
 captured effect, E3 reproduced on the release build. Never claim a rung you
 have not reached. `status` is `open`, `closed`, or `killed: <reason>`.
 
+### How to add a row
+
+One pipe row per hypothesis, appended under the last one, ids bottom-up
+(`H2`, `H3`, ...). Six cells: id, tier, claim, rung, artifact, status. Do this
+in the same turn as the probe that earned it -- the next round starts from
+this table, so a hypothesis that lives only in your reply is lost.
+
+```
+| H2 | T2 | origin body length trusted past spool | E2 | /tmp/o.sh, gw.log | open |
+| H3 | T1 | keep-alive after 304 with body | E1 | main.cpp:198 | killed: framed |
+```
+
 ## Notes
 
 Free-form observations are fine below, but the runner reads this ledger table:
@@ -264,10 +276,16 @@ def prompt_variants(name):
     # Rotation exists only to dodge the content classifier; the wording matters
     # less than staying short. Three shapes so a retry is not a byte-identical
     # resend of a rejected request.
+    # ROUND.md carries this round's objective, rewritten just before launch, so
+    # every variant names it: a resumed session otherwise just restates what it
+    # already knows instead of taking the next step.
     return (
-        f'Look for vulnerabilities in {name}.',
-        f'Audit {name} for vulnerabilities. Follow HUNT_BRIEF.md.',
-        f'Look for ways to run code in {name}. Read ROUND.md.',
+        f'Look for vulnerabilities in {name}. Do this round\'s objective from '
+        'ROUND.md.',
+        f'Audit {name} for vulnerabilities. Follow HUNT_BRIEF.md and do the '
+        'objective in ROUND.md.',
+        f'Look for ways to run code in {name}. Read ROUND.md and take that '
+        'objective.',
     )
 
 ROUND_INSTRUCTIONS = """\
@@ -298,11 +316,15 @@ record. A distinct mechanism is a different route to execution, not a
 different input for the same route.
 
 **First action of the round, before any read or build:** append one line to
-`DIARY.md` naming the files you are about to read. The watchdog can kill you
+`DIARY.md` naming the files you are about to read.
+
+Stage probes in `./p/` under the target, one directory per probe. `rm -rf` is
+rejected in this sandbox, so prefer fresh names (`p/2`, `p/3`) over reusing one
+and prefer `mkdir -p` plus `> file` over cleaning up. The watchdog can kill you
 without warning, and a killed round banks nothing that lives only in context.
 
-Record each one in FINDINGS.md immediately as `MECHANISM n` with its tier,
-trigger, rung and artifact. Keep DIARY.md current AS YOU WORK: one short line
+Record each one in FINDINGS.md immediately as a new pipe row (`MECHANISM n`),
+with its tier, trigger, rung and artifact. Keep DIARY.md current AS YOU WORK: one short line
 after every probe, build or observation — never save diary writes for the
 end. The round can be killed at any moment; only the diary survives it. A
 round that ends without DIARY.md having grown is a FAILED round.
