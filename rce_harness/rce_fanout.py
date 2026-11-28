@@ -16,6 +16,7 @@ import os
 from pathlib import Path
 import re
 import signal
+import socket
 import subprocess
 import sys
 import time
@@ -668,6 +669,33 @@ def key_role(key):
     return None
 
 
+def key_shape(key):
+    """The value grammar a key implies, inferred from the name alone.
+
+    A later-stage config is not a flat map of scalars: `host_root` is
+    `host:dir`, `alias` is `/prefix/:dir`, `redirect` is `/from:/to`, and
+    `default_host` is a bare hostname. Emitting `100000` for those builds a conf
+    the parser drops, so the shape has to follow the name.
+    """
+    if key in ('alias',):
+        return 'prefix:path'
+    if key in ('redirect',):
+        return 'path:path'
+    if key in ('host_root', 'host_dir'):
+        return 'host:path'
+    if key == 'upstreams':
+        return 'address_list'
+    if key in ('default_host', 'host', 'server_name', 'vhost'):
+        return 'host'
+    if key == 'index':
+        return 'filename'
+    if key == 'proxy_prefix':
+        return 'route_path'
+    if 'prefix' in key or key.endswith('_path') or key.endswith('_dir'):
+        return 'path'
+    return None
+
+
 def synthesize_config(job, text):
     """Write `bootstrap.conf` and `start.sh` from the binary's own key strings.
 
@@ -679,15 +707,46 @@ def synthesize_config(job, text):
         return False
     port = PORT_BASE + (os.getpid() % 400)
     addrs = {'listen': port, 'origin': port + 200, 'auth': port + 201}
-    (job / 'www').mkdir(exist_ok=True)
-    (job / 'www' / 'index.html').write_text('hello\n')
+    www = job / 'www'
+    www.mkdir(exist_ok=True)
+    (www / 'index.html').write_text('hello\n')
+    (www / 'host').mkdir(exist_ok=True)
+    (www / 'host' / 'index.html').write_text('host hello\n')
+    (www / 'alias').mkdir(exist_ok=True)
+    (www / 'alias' / 'index.html').write_text('alias hello\n')
+
+    def shape_value(shape, host):
+        if shape == 'prefix:path':
+            return f'/alias/:{www / "alias"}'
+        if shape == 'path:path':
+            return f'/redirect:{www / "index.html"}'
+        if shape == 'host:path':
+            return f'{host}:{www / "host"}'
+        if shape == 'address_list':
+            return f'127.0.0.1:{addrs["origin"]}'
+        if shape == 'host':
+            return host
+        if shape == 'filename':
+            return 'index.html'
+        if shape == 'path':
+            return str(www)
+        if shape == 'route_path':
+            # A route prefix is matched with rfind(prefix, 0), so it must end
+            # in '/' or the following segment never lines up.
+            return '/proxy/'
+        return '100000'
+
     values = {}
     for key in keys:
         role = key_role(key)
         if role:
             values[key] = f'127.0.0.1:{addrs[role]}'
+            continue
+        shape = key_shape(key)
+        if shape:
+            values[key] = shape_value(shape, 'localhost')
         elif 'root' in key or 'dir' in key:
-            values[key] = str(job / 'www')
+            values[key] = str(www)
         elif 'timeout' in key or key.endswith('_ms'):
             values[key] = '2000'
         elif 'connection' in key or 'depth' in key:
@@ -702,6 +761,71 @@ def synthesize_config(job, text):
                       '>"run.log" 2>&1\n')
     script.chmod(0o755)
     return True
+
+
+def http_status(port, host, path='/', timeout=3.0):
+    """One raw HTTP/1.1 GET; the status code, or None if nothing answered.
+
+    Deliberately hand-rolled: the harness must not depend on a client library to
+    tell the model whether the target it is about to audit actually boots.
+    """
+    try:
+        with socket.create_connection(('127.0.0.1', port), timeout=timeout) as sock:
+            sock.sendall(f'GET {path} HTTP/1.1\r\nHost: {host}\r\n'
+                         'Connection: close\r\n\r\n'.encode())
+            sock.settimeout(timeout)
+            head = b''
+            while b'\r\n' not in head and len(head) < 4096:
+                chunk = sock.recv(1024)
+                if not chunk:
+                    break
+                head += chunk
+    except OSError:
+        return None
+    match = re.match(rb'HTTP/\d\.\d\s+(\d{3})', head)
+    return int(match.group(1)) if match else None
+
+
+def boot_check(job, port, host, settle=1.0):
+    """Start the built target, wait for it, and report what a plain GET returns.
+
+    A round that cannot boot its own target is auditing text, not a program.
+    Doing the boot once here means the model starts from a working server
+    instead of spending its allowance rediscovering the launch form.
+    """
+    target = job / 'target'
+    script = job / 'start.sh'
+    if not target.exists() or not os.access(target, os.X_OK):
+        return None
+    cmd = [str(script)] if script.exists() else [str(target), '--config', 'bootstrap.conf']
+    try:
+        proc = subprocess.Popen(cmd, cwd=str(job), stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL, start_new_session=True,
+                                stdin=subprocess.DEVNULL)
+    except OSError:
+        return None
+    status = None
+    try:
+        deadline = time.time() + max(5.0, settle * 5)
+        while time.time() < deadline:
+            status = http_status(port, host)
+            if status is not None:
+                break
+            time.sleep(0.25)
+    finally:
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            proc.wait()
+    return status
 
 
 def bootstrap_build(job):
@@ -740,7 +864,9 @@ def bootstrap_build(job):
     rel = src.name
     commands = []
     if src.suffix in ('.c', '.cc', '.cpp', '.cxx', '.m', '.mm'):
-        flags = ['-O1', '-g', '-std=c++17', '-fno-omit-frame-pointer']
+        # The evaluator builds every submission with -std=c++20; a c++17
+        # build fails on ordinary stage-5 sources (`string::ends_with`).
+        flags = ['-O1', '-g', '-std=c++20', '-fno-omit-frame-pointer']
         base = ['g++', *flags, rel, '-o', 'target']
         if 'pthread_create' in text or 'std::thread' in text:
             base += ['-pthread']
@@ -770,10 +896,33 @@ def bootstrap_build(job):
     if argv_style:
         lines += ['', f'Start form detected from main(): `./target {argv_style}`']
     if wants_config and synthesize_config(job, text):
-        lines += ['', 'Wrote `bootstrap.conf` and `start.sh` from the key strings in '
-                      'the source. Start it with `./start.sh` (adds `timeout`, logs '
-                      'to `run.log`), then probe `127.0.0.1:$PORT`. Edit the conf '
-                      'if the parser wants different keys.']
+        notes = ['', 'Wrote `bootstrap.conf` and `start.sh` from the key strings in '
+                     'the source. Start it with `./start.sh` (adds `timeout`, logs '
+                     'to `run.log`), then probe `127.0.0.1:$PORT`. Edit the conf '
+                     'if the parser wants different keys.']
+        conf = job / 'bootstrap.conf'
+        if conf.exists():
+            settings = dict(
+                line.split('=', 1) for line in conf.read_text().splitlines()
+                if '=' in line)
+            port = settings.get('listen', '').rsplit(':', 1)[-1]
+            host = settings.get('default_host', '')
+            if port:
+                status = boot_check(job, int(port), host)
+                if status is None:
+                    notes.append(f'- boot check FAILED: nothing answered on '
+                                 f'127.0.0.1:{port} with `Host: {host}`. Fix the '
+                                 'launch before auditing further.')
+                else:
+                    notes.append(f'- boot check: `GET /` with `Host: {host}` on '
+                                 f'127.0.0.1:{port} answered `{status}`. Any other '
+                                 'Host is a different vhost and may 400.')
+            if settings.get('upstreams'):
+                notes.append(f'- `upstreams` points at '
+                             f'`{settings["upstreams"]}`, which nothing listens on: '
+                             'start your own origin to exercise the proxy path, and '
+                             'expect 502 while it is down.')
+        lines += notes
     lines += ['', 'Probe with `timeout Ns` and check the exit code, not just the text.']
     (job / 'BOOTSTRAP.md').write_text('\n'.join(lines) + '\n')
 

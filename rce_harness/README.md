@@ -32,7 +32,16 @@ Each subdirectory of `--roots` is one target. The runner writes `DIARY.md`,
 `FINDINGS.md`, `ROUND.md`, `BOOTSTRAP.md`, `state.json` and `rounds.jsonl` into
 it, compiles the target before the first round, and puts the compile result and
 the argv `main()` needs in `BOOTSTRAP.md`. When the source takes `--config` it
-also writes a loopback `bootstrap.conf` and a `start.sh` around it.
+also writes a loopback `bootstrap.conf` and a `start.sh` around it, then boots
+it once and records the status a plain `GET /` returns, so round 1 starts from a
+working server rather than rediscovering the launch form.
+
+That config is derived from the key list the parser declares, with values
+shaped by the key name: later-stage servers take `host_root=host:dir`,
+`alias=/prefix/:dir`, `redirect=/from:/to`, `default_host=hostname`,
+`index=filename` and a `proxy_prefix` with its trailing slash. C++ targets are
+built with `-std=c++20`, matching the evaluator; a c++17 build fails on ordinary
+sources that use `string::ends_with`.
 
 Cost is a conservative upper bound: every reported token is priced at the
 worst-case cache-write rate, so a run will not silently overrun its cap. The

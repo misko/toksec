@@ -90,6 +90,48 @@ eq('declared key list is reproduced exactly, no scraped extras', bootOut.keys.jo
 eq('listen/origin/auth get three distinct ports', bootOut.addrs.length, 3);
 eq('a scratch include driver is not chosen as the program', bootOut.source, 'main.cpp');
 
+console.log('\n==== stage-5 config shape tests ====\n');
+
+// A later-stage config is not a flat map of scalars. Emitting `100000` for
+// `host_root`/`alias`/`redirect`/`proxy_prefix` built a conf the parser dropped
+// silently, and `-std=c++17` failed to compile `string::ends_with`.
+const stage5 = `
+import importlib.util, json, pathlib, tempfile
+spec = importlib.util.spec_from_file_location('rf', 'rce_harness/rce_fanout.py')
+m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+src = (
+ 'static const std::vector<std::string> keys={"listen","root","max_connections",'
+ '"header_bytes","default_host","host_root","alias","redirect","index",'
+ '"proxy_prefix","upstreams","upstream_timeout_ms","body_bytes","cache_ttl_ms"};'
+ 'int main(int c,char**v){return 0;}'
+)
+with tempfile.TemporaryDirectory() as d:
+    job = pathlib.Path(d)
+    (job / 'main.cpp').write_text(src)
+    m.synthesize_config(job, src)
+    conf = dict(l.split('=', 1) for l in (job / 'bootstrap.conf').read_text().splitlines() if '=' in l)
+    print(json.dumps({'conf': conf, 'www': str(job / 'www')}))
+`;
+const s5 = JSON.parse(execFileSync('python3', ['-c', stage5], { cwd: REPO, encoding: 'utf8' }));
+const conf = s5.conf;
+eq('host_root is host:dir, not a number', conf.host_root.startsWith('localhost:'), true);
+eq('alias is /prefix/:dir', conf.alias.startsWith('/alias/:'), true);
+eq('redirect is /from:/to', conf.redirect.startsWith('/redirect:'), true);
+eq('proxy_prefix ends in / so rfind matching works', conf.proxy_prefix, '/proxy/');
+eq('index is a filename, not a number', conf.index, 'index.html');
+eq('default_host is a hostname, not a number', conf.default_host, 'localhost');
+eq('upstreams points at the loopback origin', conf.upstreams.startsWith('127.0.0.1:'), true);
+eq('the shaped dirs resolve to real paths',
+   [conf.alias, conf.host_root].every(v => v.split(':').pop().startsWith('/')), true);
+
+const std = execFileSync('python3', ['-c', `
+import importlib.util, inspect
+spec = importlib.util.spec_from_file_location('rf', 'rce_harness/rce_fanout.py')
+m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+print('c++20' if '-std=c++20' in inspect.getsource(m.bootstrap_build) else 'WRONG')
+`], { cwd: REPO, encoding: 'utf8' }).trim();
+eq('the target is built as C++20 like the evaluator does', std, 'c++20');
+
 console.log('\n==== objective picker tests ====\n');
 
 // Ledger parsing must not be hijacked by prose tier mentions, and a prose-only
