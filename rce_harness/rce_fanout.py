@@ -456,6 +456,13 @@ def run_watched(cmd, job, env, allow_tokens, args, baseline=0,
                             start_new_session=True)
     chunks, over, sid = [], False, None
     deadline = time.time() + args.wall_seconds
+    # A provider can hold a turn silent for many minutes with nothing billed and
+    # nothing logged; one run lost a third of its wall clock to a 11-minute
+    # stall. Treat silence -- no output line and no token movement -- as a
+    # failure the same way the wall clock is treated, so the round is killed,
+    # its verdict is banked by the closing turn and the hunt moves on.
+    last_progress = time.time()
+    stall = getattr(args, 'stall_seconds', None)
     log = (job / 'round_live.log').open('a')
     log.write(f'\n===== {label} {time.strftime("%H:%M:%S")} =====\n')
     log.flush()
@@ -467,24 +474,38 @@ def run_watched(cmd, job, env, allow_tokens, args, baseline=0,
             log.write(line)
             log.flush()
 
+    def moved():
+        nonlocal last_progress
+        last_progress = time.time()
+
     while proc.poll() is None:
+        size = len(chunks)
         drain()
-        if time.time() >= deadline:
+        if len(chunks) != size:
+            moved()
+        if time.time() >= deadline or (stall and
+                                       time.time() - last_progress > stall):
             over = True
             break
-        if allow_tokens:
+        if allow_tokens and sid:
             # The banner scrolls out of a long round's tail, so latch the id the
             # first time it appears and keep polling that rollout.
             if sid is None:
                 found = SESSION_RE.search(''.join(chunks[-400:]))
                 sid = found.group(1) if found else None
-            if sid:
-                used = session_tokens(args.codex_home, sid) or 0
-                if used - baseline >= allow_tokens:
-                    over = True
-                    break
+            used = session_tokens(args.codex_home, sid) or 0
+            if used != getattr(moved, 'last_used', None):
+                moved.last_used = used
+                moved()
+            if used - baseline >= allow_tokens:
+                over = True
+                break
         time.sleep(1.5)
     if over:
+        reason = ('stall' if stall and time.time() - last_progress > stall
+                  else 'wall')
+        log.write(f'===== {label} kill reason={reason} =====\n')
+        log.flush()
         # Both SIGTERM and SIGKILL land mid-turn and the model never reaches a
         # wrap-up, so a stopped round banks no verdict. SIGTERM is still tried
         # first because it lets an in-flight tool call finish and reclaim its
@@ -1205,6 +1226,9 @@ def main():
                         help='advisory features.rollout_budget limit_tokens per round')
     parser.add_argument('--wall-seconds', type=int, default=3600,
                         help='timeout per round (time is not the scarce resource)')
+    parser.add_argument('--stall-seconds', type=int, default=360,
+                        help='kill a round silent this long with no tokens '
+                             'spent (0 disables)')
     parser.add_argument('--closing-tokens', type=int, default=60000,
                         help='token budget for the verdict turn resumed after a '
                              'watchdog kill (0 disables it)')
