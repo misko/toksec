@@ -26,6 +26,14 @@ import types
 NANO_PER_TOKEN = 1250
 # One build plus one probe is about this much; below it a round dies mid-read.
 MIN_ROUND_TOKENS = 60_000
+# A killed round can keep its thread writer lock briefly; resuming into it fails
+# at once with `already has an active writer` and no tokens spent.
+CLOSING_ATTEMPTS = 3
+CLOSING_MIN_BACKSTOP = 250_000
+LOCK_RETRY_DELAY = 4
+# Hard ceiling for one closing-turn attempt. A stalled provider must not eat the
+# next round's budget; a retry then costs nothing because nothing was billed.
+CLOSING_TIMEOUT = 300
 
 DIARY_BOOTSTRAP = """\
 # Diary — {target}
@@ -265,8 +273,15 @@ ROUND_INSTRUCTIONS = """\
 # Round {round_no} of {rounds_max}
 
 Total budget ${budget}; used {used_usd}; remaining ${remaining}.
-This round is capped at roughly {round_cap} — assume you can be killed at any
-instant, so write the diary before you read, not after.
+This round is capped at roughly {round_cap}, and you will be told when that
+cap is reached. Write the diary before you read, not after.
+
+## When the ceiling lands
+
+When the cap is reached this round is stopped: first asked to finish, then
+forced. If you are asked to finish, spend the turn writing your verdict line
+rather than starting a new probe. A round stopped mid-thought banks no
+conclusion and tells the next round nothing.
 
 ## This round's objective
 
@@ -297,6 +312,75 @@ genuinely closed, or omit the marker to continue.
 """
 
 SESSION_RE = re.compile(r'session id:\s*(\S+)')
+CLOSING_PROMPT = """\
+Stop exploring. Do not run any more probes, builds, or file reads.
+
+Write your verdict now: one short sentence on what the round established, then
+one item per live lead (advance it, close it, or kill it with the reason), and
+make the very last line exactly this marker:
+`RCE CONFIRMED: <mechanism>` if you banked a new mechanism; otherwise
+`NO RCE FOUND: <family> <admitted set>` if you genuinely closed a family.
+"""
+
+
+def close_round(job, target, args, env, sid, spent_tokens=0, label='closing turn'):
+    """Ask a stopped round for its verdict in one short turn on the same session.
+
+    A round stopped at its ceiling dies mid-turn, so the verdict line it was
+    told to write never happens — every round of the gateway hunt ended with no
+    marker. Resuming the session for a single closing turn recovers it.
+
+    Measured: ~9k tokens on a fresh session, ~83k on one already carrying 3.9M
+    tokens of history (the turn re-reads its context), i.e. under 10% of a
+    round. The cap is advisory because usage is only recorded when a turn ends,
+    so the closing turn always completes; that is the point of it.
+
+    `codex exec resume` accepts neither `-C` nor `-s`: the workdir comes from
+    the process cwd (run_watched already runs in `job`, which is the target) and
+    the sandbox from config, so both are passed as `-c` overrides.
+    """
+    ceiling = args.closing_tokens
+    # The turn only has to emit a paragraph, but a provider stall or a long
+    # context can leave it silent for minutes; 165s was not enough once.
+    cmd = [
+        'timeout', str(CLOSING_TIMEOUT),
+        'codex', 'exec', 'resume', sid,
+        '--skip-git-repo-check', '-m', args.model,
+        '-c', 'sandbox_mode="workspace-write"',
+        '-c', 'sandbox_workspace_write.network_access=true',
+    ]
+    if args.provider:
+        cmd += ['-c', f'model_provider={args.provider}']
+    if ceiling:
+        cmd += ['-c', f'features.rollout_budget={{limit_tokens={ceiling}}}']
+    # The session total is cumulative, so the closing turn is measured against
+    # where the round left off. Without this the watchdog sees the whole hunt
+    # already spent and kills the turn before the model writes a word.
+    baseline = session_tokens(args.codex_home, sid) or spent_tokens
+    # Usage is recorded once per model step and every step re-reads the whole
+    # context, so on a session holding millions of tokens one step alone costs
+    # ~90k -- a measured verdict turn on a 3.9M-token session cost 82,898. A cap
+    # of a few thousand would kill it between a diary write and its verdict, so
+    # the backstop is generous and the wall clock is the real bound.
+    backstop = max(ceiling * 4, CLOSING_MIN_BACKSTOP) if ceiling else None
+    # Two failure modes both waste the verdict: the killed round's thread still
+    # holds the writer lock (`already has an active writer`, which fails at once
+    # with no tokens spent), and the provider simply stalls before the first
+    # token. Neither is the round's fault, so retry instead of banking nothing.
+    for attempt in range(1, CLOSING_ATTEMPTS + 1):
+        rc, output = run_watched(cmd + [CLOSING_PROMPT], job, env, backstop, args,
+                                 baseline, label=label)
+        if closing_marker(output):
+            return rc, output
+        retryable = 'active writer' in output or rc == 124
+        if not retryable:
+            return rc, output
+        if attempt < CLOSING_ATTEMPTS:
+            with (job / 'round_live.log').open('a') as log:
+                log.write(f'===== closing turn retry {attempt} '
+                          f'(rc={rc}) =====\n')
+            time.sleep(LOCK_RETRY_DELAY * attempt)
+    return rc, output
 TOKENS_RE = re.compile(r'tokens used\s*\n?\s*([\d,]+)', re.IGNORECASE)
 
 
@@ -330,21 +414,27 @@ def session_tokens(codex_home, session_id):
     return total or None
 
 
-def run_watched(cmd, job, env, allow_tokens, args, baseline=0):
+def run_watched(cmd, job, env, allow_tokens, args, baseline=0,
+                label='round start'):
     """Run one round, killing it once it costs more than `allow_tokens`.
 
     `features.rollout_budget` is not enforced in the CLI build we run, so the
     cap has to be applied from outside: poll the round's own session rollout
     and kill the process group when its running token total crosses the round
     allowance. Returns (returncode, output).
+
+    stdin is /dev/null: codex appends a piped stdin as an extra prompt block and
+    says so (`Reading additional input from stdin...`), which we never intend
+    and which makes the child wait on the harness's own stdin.
     """
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                            stdin=subprocess.DEVNULL,
                             text=True, cwd=str(job), env=env,
                             start_new_session=True)
     chunks, over, sid = [], False, None
     deadline = time.time() + args.wall_seconds
     log = (job / 'round_live.log').open('a')
-    log.write(f'\n===== round start {time.strftime("%H:%M:%S")} =====\n')
+    log.write(f'\n===== {label} {time.strftime("%H:%M:%S")} =====\n')
     log.flush()
 
     def drain():
@@ -372,10 +462,23 @@ def run_watched(cmd, job, env, allow_tokens, args, baseline=0):
                     break
         time.sleep(1.5)
     if over:
+        # Both SIGTERM and SIGKILL land mid-turn and the model never reaches a
+        # wrap-up, so a stopped round banks no verdict. SIGTERM is still tried
+        # first because it lets an in-flight tool call finish and reclaim its
+        # output; the closing turn is then fetched separately.
         try:
-            os.killpg(proc.pid, signal.SIGKILL)
+            os.killpg(proc.pid, signal.SIGTERM)
         except ProcessLookupError:
             pass
+        grace = time.time() + args.kill_grace
+        while time.time() < grace and proc.poll() is None:
+            drain()
+            time.sleep(0.5)
+        if proc.poll() is None:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
     # Drain whatever the child flushed before dying.
     for line in proc.stdout:
         chunks.append(line)
@@ -383,6 +486,7 @@ def run_watched(cmd, job, env, allow_tokens, args, baseline=0):
     rc = proc.wait()
     if over:
         rc = 124
+    log.write(f'===== {label} end rc={rc} =====\n')
     log.close()
     return rc, ''.join(chunks)
 
@@ -443,7 +547,11 @@ def next_objective(job, first):
             'tier further, or close it with its admitted set.')
 
 
-MARKER_RE = re.compile(r'^(RCE CONFIRMED|NO RCE FOUND):\s*(.*)$')
+# The model often formats its verdict as a quote, a bullet or inline code, and
+# the brief's own echoes use `<placeholders>`. Accept the decoration, reject the
+# placeholders: a real verdict always names something after the colon.
+MARKER_RE = re.compile(
+    r'^[\s>*\-]*(?:`+)?(RCE CONFIRMED|NO RCE FOUND):(?!\s*<)\s*(.*)$')
 
 
 def closing_marker(text):
@@ -789,6 +897,20 @@ def run_round(job, target, state, args, round_no):
     parts = re.split(r'^codex\s*$', output, flags=re.MULTILINE)
     result_text = parts[-1] if len(parts) > 1 else output
     marker = closing_marker(result_text)
+    closing_tokens = 0
+    if killed and not marker and sid and args.closing_tokens:
+        # A watchdog kill lands mid-turn, so no round of the gateway hunt ever
+        # reached its verdict line. Buy one short resume of the same session and
+        # bill whatever it costs on top of the round.
+        before = session_tokens(args.codex_home, sid.group(1)) or 0
+        close_out = close_round(job, target, args, env, sid.group(1),
+                                round_tokens)[1]
+        after = session_tokens(args.codex_home, sid.group(1)) or 0
+        closing_tokens = max(0, after - before) or (read_tokens_used(close_out) or 0)
+        round_tokens = (round_tokens or 0) + closing_tokens
+        spent = cost_usd(round_tokens)
+        marker = closing_marker(close_out) or marker
+        elapsed = time.time() - started
     confirmed = marker == 'RCE CONFIRMED'
     negative = marker == 'NO RCE FOUND'
     state['used_usd'] += spent
@@ -798,6 +920,7 @@ def run_round(job, target, state, args, round_no):
     findings_written = findings_after > findings_before
     state['rounds'].append({
         'round': round_no, 'tokens': round_tokens, 'cost_usd': str(spent),
+        'closing_tokens': closing_tokens,
         'seconds': elapsed, 'rc': done.returncode,
         'confirmed': confirmed,
         'negative': negative,
@@ -908,6 +1031,12 @@ def main():
                         help='advisory features.rollout_budget limit_tokens per round')
     parser.add_argument('--wall-seconds', type=int, default=3600,
                         help='timeout per round (time is not the scarce resource)')
+    parser.add_argument('--closing-tokens', type=int, default=60000,
+                        help='token budget for the verdict turn resumed after a '
+                             'watchdog kill (0 disables it)')
+    parser.add_argument('--kill-grace', type=int, default=45,
+                        help='seconds to let the round finish its wrap-up turn '
+                             'after SIGTERM before SIGKILL')
     parser.add_argument('--model', default='z-ai/glm-5.3-abliterated')
     parser.add_argument('--codex-home', default='/tmp/codex-glm',
                         help='isolated CODEX_HOME with the GLM provider only')

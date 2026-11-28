@@ -37,11 +37,19 @@ also writes a loopback `bootstrap.conf` and a `start.sh` around it.
 Cost is a conservative upper bound: every reported token is priced at the
 worst-case cache-write rate, so a run will not silently overrun its cap. The
 round cap is clamped by the money left, and the watchdog kills a round that
-crosses its token allowance.
+crosses its token allowance. Measured on a real hunt, 92% of billed input
+tokens were cache hits, so the reported figure overstates actual spend by
+roughly 4x; treat it as a ceiling, not an invoice.
+
+`--reuse-session` carries one conversation across rounds so each round stops
+paying to re-read what the last one read; the watchdog and the billing then
+work on token deltas against the session total.
 
 Relevant flags:
 
 - `--round-usd` — per-round cap, clamped by the remaining budget
+- `--reuse-session` — continue one session across rounds instead of starting fresh
+- `--closing-tokens` — token budget for the verdict turn bought after a kill, default 60000
 - `--stop-on-negative` — end a target at its first `NO RCE FOUND` (default: keep spending)
 - `--resume` — skip targets already in a terminal state
 - `--wall-seconds` — per-round wall clock, default 3600
@@ -54,6 +62,30 @@ A round ends with `RCE CONFIRMED: <mechanism>` or
 and the brief both quote those markers, so an echo is not a verdict; only an
 anchored final line counts, and the nearest marker is used when a killed round
 leaves trailing tool output.
+
+The watchdog stops a round mid-turn, and a stopped round never reaches its
+marker — this was true of every round of the gateway hunt (0/7). SIGTERM does
+not coax a wrap-up; the process dies in about two seconds at whatever tool call
+was in flight. So a killed round with no marker gets one resumed closing turn
+(`codex exec resume <session> <stop-and-verdict prompt>`), which reliably
+produces the verdict for about 9k tokens on a short session and 83k on one
+already carrying millions. `rounds.jsonl` records that spend as
+`closing_tokens` and includes it in the round's `tokens` and `cost_usd`.
+
+Three things make that turn reliable, each learned from a run that lost its
+verdict:
+
+- `codex exec resume` rejects `-C` and `-s`; the workdir comes from the process
+  cwd and the sandbox from `-c` overrides.
+- The turn is billed from the session total at the moment of the kill, not from
+  zero, or the watchdog kills it before its first token.
+- A killed round's thread keeps its writer lock briefly, and a stalled provider
+  can stay silent past a normal timeout. Both retry (up to 3 attempts); a
+  conflict costs no tokens and a stall is not billed until a turn ends.
+
+The verdict itself is often formatted as inline code, a bullet or a quote, so
+the parser accepts that decoration while still rejecting the brief's
+`<placeholder>` echoes.
 
 ## Tests
 

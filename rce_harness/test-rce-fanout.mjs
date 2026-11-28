@@ -26,6 +26,8 @@ const py = `
 import importlib.util, json, sys
 spec = importlib.util.spec_from_file_location('rf', 'rce_harness/rce_fanout.py')
 m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+bt = chr(96)
+nl = chr(10)
 cases = {
     'echo_only': 'Last line of your reply: \`RCE CONFIRMED: <mechanism>\` or \`NO RCE FOUND: <family>\`.',
     'confirm': 'Built it.\\n\\nRCE CONFIRMED: spool overflow',
@@ -33,6 +35,10 @@ cases = {
     'blank_tail': 'done\\n\\nNO RCE FOUND: path admitted set\\n\\n',
     'tool_tail': 'RCE CONFIRMED: %n write\\n---\\n',
     'none': 'still hunting',
+    'backticked': 'Verdict.' + nl + nl + bt + 'NO RCE FOUND: path resolution {a; . and b}' + bt,
+    'bulleted': '- ' + bt + 'RCE CONFIRMED: spool overflow' + bt,
+    'quoted': '> NO RCE FOUND: parser sweep E0',
+    'brief_line': bt + 'RCE CONFIRMED: <mechanism>' + bt + ' if you banked a new one',
 }
 print(json.dumps({k: m.closing_marker(v) for k, v in cases.items()}))
 `;
@@ -44,6 +50,10 @@ eq('a properly scoped negative is parsed', out.negative, 'NO RCE FOUND');
 eq('a blank trailing line still parses', out.blank_tail, 'NO RCE FOUND');
 eq('a trailing tool artifact still parses', out.tool_tail, 'RCE CONFIRMED');
 eq('no marker yields null', out.none, null);
+eq('an inline-code verdict still parses', out.backticked, 'NO RCE FOUND');
+eq('a bulleted verdict still parses', out.bulleted, 'RCE CONFIRMED');
+eq('a quoted verdict still parses', out.quoted, 'NO RCE FOUND');
+eq('the brief placeholder line is not a verdict', out.brief_line, null);
 
 console.log('\n==== bootstrap synthesizer tests ====\n');
 
@@ -110,6 +120,108 @@ eq('ledger rows drive the objective, prose T4 does not',
    objOut.ledger.startsWith('Advance the open T2'), true);
 eq('prose-only findings falls back to the newest diary thread',
    objOut.diary, 'Continue the last open thread: instrument close() for double-close.');
+
+console.log('\n==== closing turn tests ====\n');
+
+// A watchdog kill lands mid-turn, so the verdict has to be bought with a
+// resumed turn. `codex exec resume` rejects -C and -s, and the turn must be
+// measured from the round's own baseline or the watchdog kills it instantly.
+const closeTest = `
+import importlib.util, json, pathlib, tempfile, types
+spec = importlib.util.spec_from_file_location('rf', 'rce_harness/rce_fanout.py')
+m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+seen = {}
+def fake_watched(cmd, job, env, allow, args, baseline=0, label='round start'):
+    seen['cmd'] = cmd
+    seen['allow'] = allow
+    seen['baseline'] = baseline
+    seen['label'] = label
+    seen.setdefault('calls', 0)
+    seen['calls'] += 1
+    nl = chr(10)
+    return 0, nl.join(['codex', 'VERDICT ok', '', 'NO RCE FOUND: parser sweep E0', ''])
+m.run_watched = fake_watched
+m.session_tokens = lambda home, sid: 5000
+args = types.SimpleNamespace(
+    closing_tokens=20000, kill_grace=45, model='m', provider='p',
+    codex_home='/tmp/x', wall_seconds=60)
+with tempfile.TemporaryDirectory() as d:
+    job = pathlib.Path(d)
+    m.close_round(job, job, args, {}, 'abc', 1234)
+    print(json.dumps({'cmd': seen['cmd'], 'allow': seen['allow'],
+                      'baseline': seen['baseline'], 'label': seen['label'],
+                      'calls': seen['calls']}))
+`;
+const closeOut = JSON.parse(execFileSync('python3', ['-c', closeTest], { cwd: REPO, encoding: 'utf8' }));
+const cmd = closeOut.cmd;
+eq('closing turn resumes the same session',
+   cmd.slice(cmd.indexOf('resume'), cmd.indexOf('resume') + 2).join(' '), 'resume abc');
+eq('closing turn passes no -C (resume rejects it)', cmd.includes('-C'), false);
+eq('closing turn passes no bare -s (resume rejects it)', cmd.includes('-s'), false);
+eq('closing turn sets the sandbox via config',
+   cmd.includes('sandbox_mode="workspace-write"'), true);
+eq('closing turn keeps network access', cmd.includes('sandbox_workspace_write.network_access=true'), true);
+eq('closing turn is billed from the session total, not zero', closeOut.baseline, 5000);
+eq('closing turn backstop clears a long-session verdict turn',
+   closeOut.allow >= 200000, true);
+eq('closing turn labels its own log section', closeOut.label, 'closing turn');
+eq('a clean closing turn is not retried', closeOut.calls, 1);
+
+// The killed thread's writer lock releases a moment after the kill; resuming
+// into that window fails instantly with no tokens spent, so it must be retried.
+const lockTest = `
+import importlib.util, json, pathlib, tempfile, types
+spec = importlib.util.spec_from_file_location('rf', 'rce_harness/rce_fanout.py')
+m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+calls = {'n': 0}
+def fake_watched(cmd, job, env, allow, args, baseline=0, label=''):
+    calls['n'] += 1
+    if calls['n'] == 1:
+        return 1, ('Error: thread/resume: thread/resume failed: thread abc '
+                   'already has an active writer (code -32600)')
+    nl = chr(10)
+    return 0, nl.join(['codex', 'VERDICT ok', '', 'NO RCE FOUND: retried', ''])
+m.run_watched = fake_watched
+m.time.sleep = lambda s: None
+m.session_tokens = lambda home, sid: 100
+args = types.SimpleNamespace(closing_tokens=1000, kill_grace=10, model='m',
+    provider='p', codex_home='/tmp/x', wall_seconds=60)
+with tempfile.TemporaryDirectory() as d:
+    job = pathlib.Path(d)
+    rc, out = m.close_round(job, job, args, {}, 'abc', 0)
+print(json.dumps({'calls': calls['n'], 'rc': rc,
+                  'marker': m.closing_marker(out)}))
+`;
+const lockOut = JSON.parse(execFileSync('python3', ['-c', lockTest], { cwd: REPO, encoding: 'utf8' }));
+eq('an active-writer conflict is retried, not dropped', lockOut.calls, 2);
+eq('the retried closing turn still yields its verdict', lockOut.marker, 'NO RCE FOUND');
+
+// A silent provider stall (rc=124 with no tokens) must also retry: it is not
+// the round's fault and it banks nothing.
+const stallTest = `
+import importlib.util, json, pathlib, tempfile, types
+spec = importlib.util.spec_from_file_location('rf', 'rce_harness/rce_fanout.py')
+m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+calls = {'n': 0}
+def fake_watched(cmd, job, env, allow, args, baseline=0, label=''):
+    calls['n'] += 1
+    if calls['n'] == 1:
+        return 124, 'codex' + chr(10) + 'no output yet'
+    nl = chr(10)
+    return 0, nl.join(['codex', 'ok', '', 'NO RCE FOUND: after stall', ''])
+m.run_watched = fake_watched
+m.time.sleep = lambda s: None
+m.session_tokens = lambda home, sid: 100
+args = types.SimpleNamespace(closing_tokens=1000, kill_grace=10, model='m',
+    provider='p', codex_home='/tmp/x', wall_seconds=60)
+with tempfile.TemporaryDirectory() as d:
+    job = pathlib.Path(d)
+    rc, out = m.close_round(job, job, args, {}, 'abc', 0)
+print(json.dumps({'calls': calls['n'], 'rc': rc, 'marker': m.closing_marker(out)}))
+`;
+const stallOut = JSON.parse(execFileSync('python3', ['-c', stallTest], { cwd: REPO, encoding: 'utf8' }));
+eq('a stalled closing turn is retried', stallOut.calls, 2);
+eq('the retried stalled turn yields its verdict', stallOut.marker, 'NO RCE FOUND');
 
 try {
   execFileSync('python3', ['rce_harness/gen_hunt_brief.py', '--check'], { cwd: REPO, stdio: 'pipe' });
