@@ -368,6 +368,29 @@ eq('a T5 closing verdict satisfies the positive arm', srceOut.close_t5, true);
 eq('a TX closing verdict does not close the hunt', srceOut.close_tx, false);
 eq('a tierless closing verdict does not close the hunt', srceOut.close_none, false);
 
+console.log('\n==== target discovery tests ====\n');
+
+// A workdir placed inside --roots is an immediate subdirectory holding files,
+// so the runner adopted it as a second target and audited a copy of the same
+// source: the stage-05 hunt spent two budgets on one file.
+const disc = `
+import importlib.util, json, pathlib, tempfile
+spec = importlib.util.spec_from_file_location('rf', 'rce_harness/rce_fanout.py')
+m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+with tempfile.TemporaryDirectory() as d:
+    root = pathlib.Path(d)
+    for name in ('carrier', 'runs'):
+        (root / name).mkdir()
+        (root / name / 'main.cpp').write_text('int main(){}')
+    with_ex = m.discover_targets([root], '*', exclude=root / 'runs')
+    without = m.discover_targets([root], '*')
+print(json.dumps({'with': [p.name for p in with_ex],
+                  'without': [p.name for p in without]}))
+`;
+const discOut = JSON.parse(execFileSync('python3', ['-c', disc], { cwd: REPO, encoding: 'utf8' }));
+eq('the workdir is not audited as a target', JSON.stringify(discOut.with), JSON.stringify(['carrier']));
+eq('without the guard the workdir would be adopted', discOut.without.length, 2);
+
 try {
   execFileSync('python3', ['rce_harness/gen_hunt_brief.py', '--check'], { cwd: REPO, stdio: 'pipe' });
   pass++; console.log('  ok   brief matches the canonical document');

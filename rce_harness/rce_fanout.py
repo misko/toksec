@@ -796,13 +796,18 @@ def fmt_usd(amount):
     return f'${amount.quantize(Decimal("0.000001"))}'
 
 
-def discover_targets(roots, pattern):
+def discover_targets(roots, pattern, exclude=None):
     """Immediate subdirectories that hold real files, yours or source.
 
     Default accepts any file so a plain source tree works; an explicit
     --pattern still narrows it. The runner's own bookkeeping files do not count
     as evidence a target is interesting.
+
+    `exclude` is the workdir. A workdir placed inside a root is itself an
+    immediate subdirectory holding files, so it was adopted as a second target
+    and audited a copy of the same source: two budgets, one source.
     """
+    excluded = {Path(exclude).resolve()} if exclude else set()
     targets = []
     for root in roots:
         base = Path(root)
@@ -810,6 +815,8 @@ def discover_targets(roots, pattern):
             raise SystemExit(f'not a directory: {base}')
         for entry in sorted(base.iterdir()):
             if not entry.is_dir():
+                continue
+            if entry.resolve() in excluded:
                 continue
             if pattern != '*':
                 if any(entry.glob(pattern)):
@@ -1457,9 +1464,9 @@ def main():
         print('warning: auth.json in --codex-home lets codex fall back to '
               'OpenAI and its cyber classifier', file=sys.stderr)
 
-    targets = discover_targets(args.roots, args.pattern)
     workdir = Path(args.workdir)
     workdir.mkdir(parents=True, exist_ok=True)
+    targets = discover_targets(args.roots, args.pattern, exclude=workdir)
     plan = [{'target': str(t)} for t in targets]
     print(json.dumps({'plan': plan, 'targets': len(targets),
                       'budget_each': args.budget_usd,
