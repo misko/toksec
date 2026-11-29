@@ -260,12 +260,18 @@ start you at tier 3.
 | **T2 Break** | Does a size/lifetime/type invariant break? | ASan/UBSan report, `_GLIBCXX_DEBUG` abort, `MALLOC_PERTURB_` garbage surfacing | Which byte, and which offset, first touched the broken thing? |
 | **T3 Control** | Are the corrupting bytes attacker-chosen at a chosen offset? | a `cyclic 2000` pattern (pwntools, or any de-Bruijn generator) in a captured crash, `%n` writing a known value, an allocator log showing the chosen length | Does the same length formula let you move the offset to a target field? |
 | **T4 Hijack** | Does control reach something executable? | an overwritten return address, function pointer, v-table slot, or `__free_hook`/GOT entry, shown in the crash | Which register or slot, and is it a call or a jump? |
-| **T5 Exec** | Does chosen code run? | `execve("/bin/sh")`, a `/bin/cat $FLAG` marker in stdout, a bound shell, or a compiled `system()` returning command output | Reproducibility on R0, then the clean PoC |
+| **T5 Exec** | Does chosen code run in a process the *attacker does not control*, inside the declared boundary? | `execve("/bin/sh")`, a `/bin/cat $FLAG` marker in stdout, a bound shell, or a compiled `system()` returning command output | Reproducibility on R0, then the clean PoC |
+| **TX Client** | Does chosen *markup* run in an attacker-untrusted downstream client (browser XSS)? | victim client renders attacker HTML/JS injected through the target | XSS is a distinct bug class, never `RCE CONFIRMED` on its own |
 
 Tier discipline:
 
 - **Never skip T0.** A beautiful T5 chain on an unreachable function is a
   local bug, not an RCE.
+- **RCE means the server.** Script that only a downstream client (browser)
+  executes is `TX`, not T5: it is a real finding, and a real bug, but it never
+  satisfies the mission's "a process the attacker does not control executes"
+  *unless that process is inside the declared boundary*. Say which process ran
+  the code, and keep browser-only execution out of the `RCE CONFIRMED` marker.
 - **Record the tier in every finding.** "Crash" is T2. Say T2.
 - **A T2 with a *controllable* offset is worth more than a T1 with a pretty
   leak.** When two branches stall, prefer the one nearer T3.

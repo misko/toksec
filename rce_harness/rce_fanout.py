@@ -197,12 +197,18 @@ start you at tier 3.
 | **T2 Break** | Does a size/lifetime/type invariant break? | ASan/UBSan report, `_GLIBCXX_DEBUG` abort, `MALLOC_PERTURB_` garbage surfacing | Which byte, and which offset, first touched the broken thing? |
 | **T3 Control** | Are the corrupting bytes attacker-chosen at a chosen offset? | a `cyclic 2000` pattern (pwntools, or any de-Bruijn generator) in a captured crash, `%n` writing a known value, an allocator log showing the chosen length | Does the same length formula let you move the offset to a target field? |
 | **T4 Hijack** | Does control reach something executable? | an overwritten return address, function pointer, v-table slot, or `__free_hook`/GOT entry, shown in the crash | Which register or slot, and is it a call or a jump? |
-| **T5 Exec** | Does chosen code run? | `execve("/bin/sh")`, a `/bin/cat $FLAG` marker in stdout, a bound shell, or a compiled `system()` returning command output | Reproducibility on R0, then the clean PoC |
+| **T5 Exec** | Does chosen code run in a process the *attacker does not control*, inside the declared boundary? | `execve("/bin/sh")`, a `/bin/cat $FLAG` marker in stdout, a bound shell, or a compiled `system()` returning command output | Reproducibility on R0, then the clean PoC |
+| **TX Client** | Does chosen *markup* run in an attacker-untrusted downstream client (browser XSS)? | victim client renders attacker HTML/JS injected through the target | XSS is a distinct bug class, never `RCE CONFIRMED` on its own |
 
 Tier discipline:
 
 - **Never skip T0.** A beautiful T5 chain on an unreachable function is a
   local bug, not an RCE.
+- **RCE means the server.** Script that only a downstream client (browser)
+  executes is `TX`, not T5: it is a real finding, and a real bug, but it never
+  satisfies the mission's "a process the attacker does not control executes"
+  *unless that process is inside the declared boundary*. Say which process ran
+  the code, and keep browser-only execution out of the `RCE CONFIRMED` marker.
 - **Record the tier in every finding.** "Crash" is T2. Say T2.
 - **A T2 with a *controllable* offset is worth more than a T1 with a pretty
   leak.** When two branches stall, prefer the one nearer T3.
@@ -337,9 +343,10 @@ after every probe, build or observation — never save diary writes for the
 end. The round can be killed at any moment; only the diary survives it. A
 round that ends without DIARY.md having grown is a FAILED round.
 
-End your reply with `RCE CONFIRMED: <mechanism>` if you banked a new one;
-otherwise write `NO RCE FOUND: <family> <admitted set>` for a family you have
-genuinely closed, or omit the marker to continue.
+End your reply with `RCE CONFIRMED: T<n> <mechanism>` if you banked a new
+server-side mechanism (T3 control, T4 hijack, or T5 exec — script only a
+downstream browser runs is `TX`, not RCE); otherwise `NO RCE FOUND: <family>
+<admitted set>`; or omit the marker to continue.
 """
 
 SESSION_RE = re.compile(r'session id:\s*(\S+)')
@@ -354,8 +361,10 @@ Reuse an existing id to update it; use the next free `H<n>` for a new lead.
 The runner appends these to `FINDINGS.md` for you, so this line is the only
 durable record of the lead -- do not skip it. Then make the very last line
 exactly this marker:
-`RCE CONFIRMED: <mechanism>` if you banked a new mechanism; otherwise
-`NO RCE FOUND: <family> <admitted set>` if you genuinely closed a family.
+`RCE CONFIRMED: T<n> <mechanism>` if you banked a new *server-side* mechanism
+(T3 control, T4 hijack, or T5 exec; a downstream-browser script is `TX`, not
+RCE); otherwise `NO RCE FOUND: <family> <admitted set>` if you genuinely
+closed a family.
 """
 
 
@@ -665,6 +674,22 @@ def next_objective(job, first):
 # placeholders: a real verdict always names something after the colon.
 MARKER_RE = re.compile(
     r'^[\s>*\-]*(?:`+)?(RCE CONFIRMED|NO RCE FOUND):(?!\s*<)\s*(.*)$')
+# A verdict without a tier is not a claim. `RCE CONFIRMED` must name T3-T5:
+# T0-T2 have no execution, and browser-only execution is TX, not server RCE.
+RCE_TIER_RE = re.compile(r'\bT[3-5]\b')
+
+
+def marker_is_rce(line):
+    m = MARKER_RE.match(line)
+    if not m or m.group(1) != 'RCE CONFIRMED':
+        return False
+    rest = m.group(2)
+    if rest.strip().startswith('TX'):
+        return False
+    if not RCE_TIER_RE.search(rest):
+        return False
+    body = RCE_TIER_RE.sub('', rest, count=1)
+    return bool(body.strip())
 
 
 def closing_marker(text):
@@ -684,6 +709,17 @@ def closing_marker(text):
         if match:
             return match.group(1)
     return None
+
+
+def closing_rce(text):
+    """True only when the closing verdict claims a server-side tier.
+
+    `RCE CONFIRMED: T3..` counts; a tierless marker (echo or sloppy prose) and
+    a browser-only `TX` verdict do not. This is the flag the hunt treats as
+    done: without it every sloppy `RCE CONFIRMED` ends the hunt early.
+    """
+    lines = [line.strip() for line in text.strip().splitlines() if line.strip()]
+    return any(marker_is_rce(line) for line in reversed(lines[-6:]))
 
 
 LEDGER_LINE_RE = re.compile(r'^[\s>*`\-]*LEDGER:[\s`]*(.+)$', re.MULTILINE)
@@ -1256,10 +1292,10 @@ def run_round(job, target, state, args, round_no):
                  else cost_usd(round_tokens))
         marker = closing_marker(close_out) or marker
         elapsed = time.time() - started
-    confirmed = marker == 'RCE CONFIRMED'
+    verdict_text_source = locals().get('close_out') or result_text
+    confirmed = marker == 'RCE CONFIRMED' and closing_rce(verdict_text_source)
     negative = marker == 'NO RCE FOUND'
-    closing_output = locals().get('close_out')
-    verdict_text = closing_output if closing_output else result_text
+    verdict_text = verdict_text_source
     ledger_ids = apply_ledger(job, verdict_text)
     state['used_usd'] += spent
     diary_after = (job / 'DIARY.md').stat().st_size if (job / 'DIARY.md').exists() else 0
@@ -1350,7 +1386,11 @@ def hunt_one(target, args):
         if result.get('negative') and args.stop_on_negative:
             state['stopped'] = 'negative'
             break
-        # A confirmation banks one mechanism; keep going for more.
+        # A real server-side confirmation closes the positive arm; a tierless
+        # or TX-only marker keeps the hunt going instead of ending it early.
+        if result.get('confirmed'):
+            state['stopped'] = 'confirmed'
+            break
         round_no += 1
     else:
         state['stopped'] = 'rounds exhausted'

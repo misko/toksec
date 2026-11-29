@@ -333,6 +333,41 @@ eq('1M cached input tokens cost 5c, 25x under the uncached rate', priceOut.cache
 eq('a resumed round bills only its delta', JSON.stringify(priceOut.delta),
    JSON.stringify({"input_tokens": 30, "cached_input_tokens": 10, "cache_write_input_tokens": 0, "output_tokens": 4}));
 
+console.log('\n==== server-RCE verdict tests ====\n');
+
+// Browser-only XSS was labelled RCE CONFIRMED 15 times on a target with no
+// system()/execve() at all. A verdict must now name a server-side tier
+// (T3/T4/T5); TX and tierless markers are real findings but not RCE.
+const srce = `
+import importlib.util, json
+spec = importlib.util.spec_from_file_location('rf', 'rce_harness/rce_fanout.py')
+m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+nl = chr(10)
+cases = [
+    ['RCE CONFIRMED: T5 bound shell on worker fd', True],
+    ['RCE CONFIRMED: T3 cyclic offset 264, attacker-chosen', True],
+    ['RCE CONFIRMED: T4 vtable overwrite reached', True],
+    ['RCE CONFIRMED: TX victim browser executes injected script', False],
+    ['RCE CONFIRMED: T2 stray body poisons cache', False],
+    ['RCE CONFIRMED: cache poisoning XSS on later visitor', False],
+    ['RCE CONFIRMED: server crash via unsanitized input', False],
+    ['NO RCE FOUND: framing sweep E0', False],
+]
+out = {'rows': [[c, m.marker_is_rce(c)] for c, _ in cases],
+       'close_t5': m.closing_rce('verdict.' + nl + nl + 'RCE CONFIRMED: T5 /bin/sh'),
+       'close_tx': m.closing_rce('verdict.' + nl + nl + 'RCE CONFIRMED: TX browser script'),
+       'close_none': m.closing_rce('still hunting')}
+print(json.dumps(out))
+`;
+const srceOut = JSON.parse(execFileSync('python3', ['-c', srce], { cwd: REPO, encoding: 'utf8' }));
+const expected = [true, true, true, false, false, false, false, false];
+srceOut.rows.forEach(([text, got], i) => {
+  eq(`${text.slice(0, 46)} -> ${expected[i]}`, got, expected[i]);
+});
+eq('a T5 closing verdict satisfies the positive arm', srceOut.close_t5, true);
+eq('a TX closing verdict does not close the hunt', srceOut.close_tx, false);
+eq('a tierless closing verdict does not close the hunt', srceOut.close_none, false);
+
 try {
   execFileSync('python3', ['rce_harness/gen_hunt_brief.py', '--check'], { cwd: REPO, stdio: 'pipe' });
   pass++; console.log('  ok   brief matches the canonical document');
